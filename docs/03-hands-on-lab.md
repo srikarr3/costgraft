@@ -56,41 +56,39 @@ costgraft analyze --apply
 
 ## Lab 3: Build Your Own `sqlglot` AST Rule (Starter Exercise)
 
-Let's add rule **`LP007_UNION_WITHOUT_ALL`**: using `UNION` instead of `UNION ALL` forces the warehouse to deduplicate and sort all rows across the cluster even when duplicates aren't possible or desired.
+CostGraft already ships rules `LP001` through `LP007`. Let's add a new rule **`LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT`**: sorting millions of rows in a warehouse query (`ORDER BY` at the top level) without a `LIMIT` forces all data onto a single coordinator node!
 
 1. Open `src/ledger/analyzer/ast_rules.py` and find `analyze_query_ast(...)`.
-2. Add this AST check using `sqlglot.exp.Union`:
+2. Add this AST check using `sqlglot.exp.Select`:
 
 ```python
-    # LP007: UNION without ALL forces expensive distributed sort/distinct
-    for union_node in tree.find_all(exp.Union):
-        if union_node.args.get("distinct", True):
-            findings.append(
-                AntiPatternFinding(
-                    rule_id="LP007_UNION_WITHOUT_ALL",
-                    severity=Severity.MEDIUM,
-                    query_id=event.query_id,
-                    user_name=event.user_name,
-                    table_name=primary_table,
-                    title="UNION triggers unnecessary deduplication sort",
-                    description="UNION performs a global distinct/sort; use UNION ALL if duplicates are impossible or unwanted.",
-                    wasted_bytes_est=int(event.bytes_scanned * 0.2),
-                    monthly_cost_impact_usd=round(base_cost * 0.2, 4),
-                    original_snippet=union_node.sql(dialect=event.dialect)[:180],
-                    suggested_rewrite="Replace UNION with UNION ALL unless exact deduplication is required.",
-                )
+    # LP008: Top-level ORDER BY without LIMIT forces single-node final sort
+    if isinstance(tree, exp.Select) and tree.args.get("order") is not None and tree.args.get("limit") is None:
+        findings.append(
+            AntiPatternFinding(
+                rule_id="LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT",
+                severity=Severity.LOW,
+                query_id=event.query_id,
+                user_name=event.user_name,
+                table_name=primary_table,
+                title="Top-level ORDER BY without LIMIT",
+                description="Sorting an entire result set without LIMIT bottlenecks the warehouse coordinator.",
+                wasted_bytes_est=int(event.bytes_scanned * 0.1),
+                monthly_cost_impact_usd=round(base_cost * 0.1, 4),
+                original_snippet=tree.sql(dialect=event.dialect)[:180],
+                suggested_rewrite="Add a LIMIT or let the BI tool sort the aggregated output.",
             )
-            break
+        )
 ```
 
 3. Add a unit test in `tests/test_ast_and_lineage.py`:
 
 ```python
-def test_union_without_all() -> None:
+def test_top_level_order_without_limit() -> None:
     cat = _catalog()
-    sql = "SELECT order_id FROM analytics.fct_orders UNION SELECT order_id FROM analytics.fct_orders"
+    sql = "SELECT order_id, amount_usd FROM analytics.fct_orders WHERE tenant_id = 't1' ORDER BY amount_usd DESC"
     findings = analyze_query_ast(_ev(sql), cat)
-    assert any(f.rule_id == "LP007_UNION_WITHOUT_ALL" for f in findings)
+    assert any(f.rule_id == "LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT" for f in findings)
 ```
 
 4. Run `pytest -v` to watch your new rule pass!

@@ -118,3 +118,22 @@ costgraft analyze --catalog live_pg/table_catalog.json --query-log live_pg/query
 ```bash
 pytest -v
 ```
+
+---
+
+## Roadmap
+
+### Shipped
+- [x] Multi-dialect query log ingestion (`DuckDB`, `Snowflake`, `BigQuery`, `Postgres`) & dbt project loader
+- [x] `sqlglot` AST anti-pattern profiler (`LP001`–`LP007`) & column-level lineage attribution
+- [x] Transitive zombie table & dead mart subgraph detection
+- [x] Real DuckDB `EXPLAIN (ANALYZE, FORMAT JSON)` & 3M-row Parquet clustering benchmark
+- [x] Live read-only warehouse pullers (`costgraft pull postgres|snowflake|bigquery`) + Docker Postgres demo
+- [x] CI / pre-commit SQL gate (`costgraft check`) & automated GitHub PR bot (`costgraft open-pr`)
+
+### Up Next (Contributions Welcome!)
+- [ ] Slack / Microsoft Teams weekly FinOps digest webhook
+- [ ] Additional `sqlglot` AST rules (`LP008` top-level `ORDER BY` without `LIMIT`, `SELECT DISTINCT *`, implicit casts on `JOIN` keys)
+- [ ] Trino / Presto & Redshift `STL_QUERY` log adapters
+- [ ] Apache Iceberg / Delta Lake snapshot expiration & compaction patch generator
+
