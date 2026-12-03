@@ -31,7 +31,7 @@ costgraft analyze
 ## 3. Beginner-Friendly "Good First Issues"
 
 If you're learning Data Engineering and want something concrete to build:
-- **New SQL AST Rule:** Add a rule in `src/ledger/analyzer/ast_rules.py` (e.g., `LP008` flagging top-level `ORDER BY` without `LIMIT`, `SELECT DISTINCT *`, or implicit casts on `JOIN` keys). See [docs/03-hands-on-lab.md](docs/03-hands-on-lab.md) for a step-by-step walkthrough!
+- **New SQL AST Rule:** Add a rule in `src/ledger/analyzer/ast_rules.py` (e.g., `LP016` flagging regex predicates in `WHERE`, unnecessary `DISTINCT` after `GROUP BY`, or `HAVING` filters on non-aggregates). See [docs/03-hands-on-lab.md](docs/03-hands-on-lab.md) and [docs/04-sql-ast-rules-reference.md](docs/04-sql-ast-rules-reference.md)!
 - **New Log Adapter:** Add a collector in `src/ledger/ingest/collectors.py` (e.g., Redshift `STL_QUERY`, Trino/Presto event logs, or Spark History JSON).
 - **Slack / Teams Summary Formatter:** Format `FinOpsReport` into a clean Slack Block Kit JSON payload.
 - **More Unit Tests:** Add edge-case SQL queries (window functions, nested CTEs, `MERGE INTO`) to `tests/test_ast_and_lineage.py`.

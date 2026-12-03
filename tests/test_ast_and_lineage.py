@@ -115,3 +115,71 @@ def test_union_without_all() -> None:
     sql = "SELECT order_id FROM analytics.fct_orders UNION SELECT order_id FROM analytics.fct_orders"
     findings = analyze_query_ast(_ev(sql), cat)
     assert any(f.rule_id == "LP007_UNION_WITHOUT_ALL" for f in findings)
+
+
+def test_rules_lp008_through_lp015() -> None:
+    cat = _catalog()
+
+    # LP008: top-level ORDER BY without LIMIT
+    f8 = analyze_query_ast(_ev("SELECT order_id FROM analytics.fct_orders WHERE tenant_id = 't1' ORDER BY order_id"), cat)
+    assert any(f.rule_id == "LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT" for f in f8)
+
+    # LP009: SELECT DISTINCT * triggers, single-col DISTINCT does not
+    f9 = analyze_query_ast(_ev("SELECT DISTINCT * FROM analytics.fct_orders WHERE tenant_id = 't1'"), cat)
+    assert any(f.rule_id == "LP009_SELECT_DISTINCT_STAR" for f in f9)
+    f9_clean = analyze_query_ast(_ev("SELECT DISTINCT tenant_id FROM analytics.fct_orders WHERE order_date = DATE '2026-01-01'"), cat)
+    assert not any(f.rule_id == "LP009_SELECT_DISTINCT_STAR" for f in f9_clean)
+
+    # LP010: NOT IN (SELECT ...)
+    f10 = analyze_query_ast(
+        _ev("SELECT order_id FROM analytics.fct_orders WHERE order_id NOT IN (SELECT customer_id FROM analytics.dim_customers)"),
+        cat,
+    )
+    assert any(f.rule_id == "LP010_NOT_IN_SUBQUERY" for f in f10)
+
+    # LP011 & LP012: CAST on join key + OR in ON
+    f11_12 = analyze_query_ast(
+        _ev(
+            "SELECT o.order_id FROM analytics.fct_orders o "
+            "JOIN analytics.dim_customers c ON CAST(o.order_id AS VARCHAR) = c.email OR o.tenant_id = c.email"
+        ),
+        cat,
+    )
+    ids_11_12 = {f.rule_id for f in f11_12}
+    assert "LP011_JOIN_KEY_CAST_OR_FUNCTION" in ids_11_12
+    assert "LP012_OR_IN_JOIN_CONDITION" in ids_11_12
+
+    # LP013: scalar subquery in SELECT projection
+    f13 = analyze_query_ast(
+        _ev(
+            "SELECT o.order_id, (SELECT MAX(c.email) FROM analytics.dim_customers c WHERE c.customer_id = o.order_id) AS m "
+            "FROM analytics.fct_orders o"
+        ),
+        cat,
+    )
+    assert any(f.rule_id == "LP013_CORRELATED_SCALAR_SUBQUERY" for f in f13)
+
+    # LP014: multiple COUNT(DISTINCT ...)
+    f14 = analyze_query_ast(
+        _ev("SELECT COUNT(DISTINCT order_id), COUNT(DISTINCT tenant_id) FROM analytics.fct_orders WHERE order_date = DATE '2026-01-01'"),
+        cat,
+    )
+    assert any(f.rule_id == "LP014_MULTI_COUNT_DISTINCT" for f in f14)
+
+    # LP015: repeated physical table scan without CTE triggers; WITH CTE does not
+    f15 = analyze_query_ast(
+        _ev(
+            "SELECT a.order_id FROM analytics.fct_orders a "
+            "JOIN analytics.fct_orders b ON a.order_id = b.order_id WHERE a.tenant_id = 't1'"
+        ),
+        cat,
+    )
+    assert any(f.rule_id == "LP015_REPEATED_TABLE_SCAN" for f in f15)
+    f15_cte = analyze_query_ast(
+        _ev(
+            "WITH base AS (SELECT order_id FROM analytics.fct_orders WHERE tenant_id = 't1') "
+            "SELECT a.order_id FROM base a JOIN base b ON a.order_id = b.order_id"
+        ),
+        cat,
+    )
+    assert not any(f.rule_id == "LP015_REPEATED_TABLE_SCAN" for f in f15_cte)

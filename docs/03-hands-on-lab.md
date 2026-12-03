@@ -56,39 +56,42 @@ costgraft analyze --apply
 
 ## Lab 3: Build Your Own `sqlglot` AST Rule (Starter Exercise)
 
-CostGraft already ships rules `LP001` through `LP007`. Let's add a new rule **`LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT`**: sorting millions of rows in a warehouse query (`ORDER BY` at the top level) without a `LIMIT` forces all data onto a single coordinator node!
+CostGraft already ships rules `LP001` through `LP015` (see [04. Rules Reference](04-sql-ast-rules-reference.md)). Let's add a new rule **`LP016_REGEX_IN_WHERE`**: running `REGEXP_LIKE` / `RLIKE` inside `WHERE` forces full-row regex evaluation on every scan instead of cheaper prefix filters.
 
 1. Open `src/ledger/analyzer/ast_rules.py` and find `analyze_query_ast(...)`.
-2. Add this AST check using `sqlglot.exp.Select`:
+2. Add this AST check using `sqlglot.exp.RegexpLike`:
 
 ```python
-    # LP008: Top-level ORDER BY without LIMIT forces single-node final sort
-    if isinstance(tree, exp.Select) and tree.args.get("order") is not None and tree.args.get("limit") is None:
-        findings.append(
-            AntiPatternFinding(
-                rule_id="LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT",
-                severity=Severity.LOW,
-                query_id=event.query_id,
-                user_name=event.user_name,
-                table_name=primary_table,
-                title="Top-level ORDER BY without LIMIT",
-                description="Sorting an entire result set without LIMIT bottlenecks the warehouse coordinator.",
-                wasted_bytes_est=int(event.bytes_scanned * 0.1),
-                monthly_cost_impact_usd=round(base_cost * 0.1, 4),
-                original_snippet=tree.sql(dialect=event.dialect)[:180],
-                suggested_rewrite="Add a LIMIT or let the BI tool sort the aggregated output.",
+    # LP016: Regex matching in WHERE forces expensive per-row regex evaluation
+    for where in tree.find_all(exp.Where):
+        rx = where.find(exp.RegexpLike)
+        if rx is not None:
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP016_REGEX_IN_WHERE",
+                    severity=Severity.MEDIUM,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=primary_table,
+                    title="Regex predicate in WHERE bypasses zone maps",
+                    description="Regex evaluation in WHERE scans every row and prevents prefix pruning.",
+                    wasted_bytes_est=int(event.bytes_scanned * 0.3),
+                    monthly_cost_impact_usd=round(base_cost * 0.3, 4),
+                    original_snippet=rx.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite="Replace with `STARTS_WITH` / `LIKE 'prefix%'` or pre-compute a boolean flag in staging.",
+                )
             )
-        )
+            break
 ```
 
 3. Add a unit test in `tests/test_ast_and_lineage.py`:
 
 ```python
-def test_top_level_order_without_limit() -> None:
+def test_regex_in_where() -> None:
     cat = _catalog()
-    sql = "SELECT order_id, amount_usd FROM analytics.fct_orders WHERE tenant_id = 't1' ORDER BY amount_usd DESC"
+    sql = "SELECT order_id FROM analytics.fct_orders WHERE REGEXP_LIKE(tenant_id, '^tenant_[0-9]+$')"
     findings = analyze_query_ast(_ev(sql), cat)
-    assert any(f.rule_id == "LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT" for f in findings)
+    assert any(f.rule_id == "LP016_REGEX_IN_WHERE" for f in findings)
 ```
 
 4. Run `pytest -v` to watch your new rule pass!

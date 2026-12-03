@@ -438,6 +438,205 @@ def analyze_query_ast(
             )
             break
 
+    # LP008: Top-level ORDER BY without LIMIT bottlenecks coordinator sort memory
+    if isinstance(tree, exp.Select) and tree.args.get("order") is not None and tree.args.get("limit") is None:
+        findings.append(
+            AntiPatternFinding(
+                rule_id="LP008_TOP_LEVEL_ORDER_WITHOUT_LIMIT",
+                severity=Severity.LOW,
+                query_id=event.query_id,
+                user_name=event.user_name,
+                table_name=primary_table,
+                title="Top-level ORDER BY without LIMIT",
+                description="Sorting an entire unbounded result set funnels all rows onto a single coordinator node.",
+                wasted_bytes_est=int(event.bytes_scanned * 0.1),
+                monthly_cost_impact_usd=round(base_cost * 0.1, 4),
+                original_snippet=tree.sql(dialect=event.dialect)[:180],
+                suggested_rewrite="Add a LIMIT clause or let downstream BI/consumers sort the aggregated dataset.",
+            )
+        )
+
+    # LP009: SELECT DISTINCT * or wide SELECT DISTINCT (often masking broken joins)
+    for sel in tree.find_all(exp.Select):
+        if sel.args.get("distinct") is None:
+            continue
+        has_star = any(isinstance(e, exp.Star) for e in sel.expressions)
+        if has_star or len(sel.expressions) >= 6:
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP009_SELECT_DISTINCT_STAR",
+                    severity=Severity.HIGH,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=primary_table,
+                    title="Wide SELECT DISTINCT forces full-row hash/sort deduplication",
+                    description=(
+                        "Applying DISTINCT across `*` or 6+ columns shuffles wide rows across the cluster "
+                        "and often hides an accidental fan-out join."
+                    ),
+                    wasted_bytes_est=int(event.bytes_scanned * 0.45),
+                    monthly_cost_impact_usd=round(base_cost * 0.45, 4),
+                    original_snippet=sel.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite="Project only unique key columns, fix the upstream join cardinality, or use GROUP BY / QUALIFY ROW_NUMBER().",
+                )
+            )
+            break
+
+    # LP010: NOT IN (SELECT ...) / != ALL (SELECT ...) NULL-trap + expensive anti-join
+    not_in_nodes: list[exp.Expression] = [
+        n for n in tree.find_all(exp.Not)
+        if isinstance(n.this, exp.In) and n.this.args.get("query") is not None
+    ]
+    not_in_nodes.extend(
+        neq for neq in tree.find_all(exp.NEQ)
+        if isinstance(neq.expression, exp.All) and neq.expression.find(exp.Select) is not None
+    )
+    if not_in_nodes:
+        first_node = not_in_nodes[0]
+        findings.append(
+            AntiPatternFinding(
+                rule_id="LP010_NOT_IN_SUBQUERY",
+                severity=Severity.HIGH,
+                query_id=event.query_id,
+                user_name=event.user_name,
+                table_name=primary_table,
+                title="NOT IN (SELECT ...) anti-pattern and NULL correctness hazard",
+                description=(
+                    "`NOT IN (SELECT ...)` returns 0 rows if the subquery emits any NULL, forcing engines "
+                    "into slow null-aware anti-joins instead of hash anti-joins."
+                ),
+                wasted_bytes_est=int(event.bytes_scanned * 0.35),
+                monthly_cost_impact_usd=round(base_cost * 0.35, 4),
+                original_snippet=first_node.sql(dialect=event.dialect)[:180],
+                suggested_rewrite="Rewrite with `WHERE NOT EXISTS (SELECT 1 FROM ... WHERE ...)` or `LEFT JOIN ... WHERE right.key IS NULL`.",
+            )
+        )
+
+    # LP011 & LP012: Join-key anti-patterns (CAST/function on join key, or OR in ON clause)
+    emitted_lp011 = False
+    emitted_lp012 = False
+    for join in tree.find_all(exp.Join):
+        on_clause = join.args.get("on")
+        if on_clause is None:
+            continue
+        if not emitted_lp012 and on_clause.find(exp.Or) is not None:
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP012_OR_IN_JOIN_CONDITION",
+                    severity=Severity.HIGH,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=primary_table,
+                    title="OR predicate inside JOIN ON forces nested-loop join",
+                    description="An `OR` condition in `JOIN ... ON` prevents distributed hash-join execution, triggering O(N*M) nested loops.",
+                    wasted_bytes_est=int(event.bytes_scanned * 0.7),
+                    monthly_cost_impact_usd=round(base_cost * 0.7, 4),
+                    original_snippet=join.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite="Split into two hash-joined branches combined with UNION ALL / UNION.",
+                )
+            )
+            emitted_lp012 = True
+
+        if not emitted_lp011:
+            for eq in on_clause.find_all(exp.EQ):
+                left_non_col = eq.this is not None and not isinstance(eq.this, exp.Column) and eq.this.find(exp.Column) is not None
+                right_non_col = eq.expression is not None and not isinstance(eq.expression, exp.Column) and eq.expression.find(exp.Column) is not None
+                if left_non_col or right_non_col:
+                    col = (eq.this.find(exp.Column) if left_non_col else eq.expression.find(exp.Column))
+                    findings.append(
+                        AntiPatternFinding(
+                            rule_id="LP011_JOIN_KEY_CAST_OR_FUNCTION",
+                            severity=Severity.CRITICAL,
+                            query_id=event.query_id,
+                            user_name=event.user_name,
+                            table_name=primary_table,
+                            column_name=col.name.lower() if col else None,
+                            title="Function or CAST on JOIN key disables hash/bloom pruning",
+                            description="Wrapping join keys in CAST/LOWER/COALESCE defeats join-filter pushdown and bloom filters.",
+                            wasted_bytes_est=int(event.bytes_scanned * 0.55),
+                            monthly_cost_impact_usd=round(base_cost * 0.55, 4),
+                            original_snippet=eq.sql(dialect=event.dialect)[:180],
+                            suggested_rewrite="Normalize and cast join key types upstream in staging models so joins compare raw columns.",
+                        )
+                    )
+                    emitted_lp011 = True
+                    break
+
+    # LP013: Scalar subquery inside SELECT projection (often correlated per-row execution)
+    for sel in tree.find_all(exp.Select):
+        scalar_subq = next((sub for proj in sel.expressions for sub in proj.find_all(exp.Subquery)), None)
+        if scalar_subq is not None:
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP013_CORRELATED_SCALAR_SUBQUERY",
+                    severity=Severity.HIGH,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=primary_table,
+                    title="Scalar subquery inside SELECT projection",
+                    description="Scalar subqueries in SELECT projections force nested re-evaluation or expensive decorrelation plans.",
+                    wasted_bytes_est=int(event.bytes_scanned * 0.45),
+                    monthly_cost_impact_usd=round(base_cost * 0.45, 4),
+                    original_snippet=scalar_subq.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite="Pre-aggregate in a CTE and attach via LEFT JOIN or window function.",
+                )
+            )
+            break
+
+    # LP014: Multiple COUNT(DISTINCT ...) in one SELECT causing multi-pass shuffles
+    for sel in tree.find_all(exp.Select):
+        distinct_counts = [
+            c for c in sel.find_all(exp.Count)
+            if isinstance(c.this, exp.Distinct) and c.find_ancestor(exp.Select) is sel
+        ]
+        if len(distinct_counts) >= 2:
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP014_MULTI_COUNT_DISTINCT",
+                    severity=Severity.MEDIUM,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=primary_table,
+                    title=f"{len(distinct_counts)}x COUNT(DISTINCT ...) in one SELECT causes multi-pass shuffle",
+                    description="Each distinct count adds an extra hash-repartition pass over the dataset.",
+                    wasted_bytes_est=int(event.bytes_scanned * 0.3),
+                    monthly_cost_impact_usd=round(base_cost * 0.3, 4),
+                    original_snippet=sel.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite="Use APPROX_COUNT_DISTINCT(...) / HLL for telemetry dashboards, or pre-aggregate distinct keys in a CTE.",
+                )
+            )
+            break
+
+    # LP015: Same physical table scanned 2+ times directly without a shared CTE
+    if tree.find(exp.With) is None:
+        cte_names = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE) if cte.alias_or_name}
+        table_counts: dict[str, int] = {}
+        for tbl in tree.find_all(exp.Table):
+            if isinstance(tbl.parent, (exp.Create, exp.Insert)) and tbl.parent.this is tbl:
+                continue
+            if not tbl.name or tbl.name.lower() in cte_names:
+                continue
+            canon = _match_catalog_name(tbl, catalog_names)
+            table_counts[canon] = table_counts.get(canon, 0) + 1
+        repeated = [(t, cnt) for t, cnt in table_counts.items() if cnt >= 2]
+        if repeated:
+            rep_tbl, rep_cnt = repeated[0]
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP015_REPEATED_TABLE_SCAN",
+                    severity=Severity.MEDIUM,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=rep_tbl,
+                    title=f"Table {rep_tbl} scanned {rep_cnt}x without a shared CTE",
+                    description="Scanning the same physical table multiple times in subqueries/self-joins multiplies I/O.",
+                    wasted_bytes_est=int(event.bytes_scanned * ((rep_cnt - 1) / rep_cnt)),
+                    monthly_cost_impact_usd=round(base_cost * ((rep_cnt - 1) / rep_cnt), 4),
+                    original_snippet=tree.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite=f"Materialize filtered `{rep_tbl}` rows once in a `WITH base AS (...)` CTE or use window functions.",
+                )
+            )
+
     return findings
 
 

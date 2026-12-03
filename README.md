@@ -25,7 +25,8 @@ New to Data Engineering, `sqlglot`, or Parquet internals? Start here:
 1. **[01. Warehouse FinOps Concepts for Beginners](docs/01-finops-concepts-for-beginners.md)** — Why `SELECT *`, `YEAR(date)`, unsorted Parquet row groups, and transitive zombies waste money.
 2. **[02. Codebase Walkthrough](docs/02-codebase-walkthrough.md)** — Guided tour of every folder in `src/ledger/` and how `pipeline.py` connects them.
 3. **[03. Hands-On Lab (15 Minutes)](docs/03-hands-on-lab.md)** — Run the demo, inspect the lineage graph & `.patch` diffs, and write your own `sqlglot` AST rule.
-4. **[Contributing Guide](CONTRIBUTING.md)** — Good first issues & how to open your first PR.
+4. **[04. Complete `sqlglot` Rules & Architecture Guide](docs/04-sql-ast-rules-reference.md)** — Why, What & How for all 15 AST rules (`LP001`–`LP015`) with before/after SQL examples.
+5. **[Contributing Guide](CONTRIBUTING.md)** — Good first issues & how to open your first PR.
 
 ---
 
@@ -34,7 +35,7 @@ New to Data Engineering, `sqlglot`, or Parquet internals? Start here:
 ```text
   Warehouse Logs & Metadata               sqlglot AST & Lineage                 Actionable Outputs
 ┌───────────────────────────┐         ┌───────────────────────────┐       ┌─────────────────────────────┐
-│ • Live Postgres/SF/BQ     │         │ • 7 AST Anti-Pattern Rules│       │ • Unified Diff PR Patches   │
+│ • Live Postgres/SF/BQ     │         │ • 15 AST Anti-Pattern Rule│       │ • Unified Diff PR Patches   │
 │ • DuckDB JSON Profiles    │────────▶│ • Column-Level Lineage    │──────▶│ • Automated GitHub PR Bot   │
 │ • Snowflake QUERY_HISTORY │         │ • Transitive Zombie BFS   │       │ • CI / Pre-Commit SQL Gate  │
 │ • BigQuery JOBS Schema    │         │ • Partition/Cluster Score │       │ • DuckDB EXPLAIN Benchmarks │
@@ -125,7 +126,7 @@ pytest -v
 
 ### Shipped
 - [x] Multi-dialect query log ingestion (`DuckDB`, `Snowflake`, `BigQuery`, `Postgres`) & dbt project loader
-- [x] `sqlglot` AST anti-pattern profiler (`LP001`–`LP007`) & column-level lineage attribution
+- [x] `sqlglot` AST anti-pattern profiler (`LP001`–`LP015`) & column-level lineage attribution
 - [x] Transitive zombie table & dead mart subgraph detection
 - [x] Real DuckDB `EXPLAIN (ANALYZE, FORMAT JSON)` & 3M-row Parquet clustering benchmark
 - [x] Live read-only warehouse pullers (`costgraft pull postgres|snowflake|bigquery`) + Docker Postgres demo
@@ -133,7 +134,7 @@ pytest -v
 
 ### Up Next (Contributions Welcome!)
 - [ ] Slack / Microsoft Teams weekly FinOps digest webhook
-- [ ] Additional `sqlglot` AST rules (`LP008` top-level `ORDER BY` without `LIMIT`, `SELECT DISTINCT *`, implicit casts on `JOIN` keys)
+- [ ] Additional `sqlglot` AST rules (`LP016` regex in `WHERE`, `SELECT` inside `HAVING`, unnecessary `DISTINCT` after `GROUP BY`)
 - [ ] Trino / Presto & Redshift `STL_QUERY` log adapters
 - [ ] Apache Iceberg / Delta Lake snapshot expiration & compaction patch generator
 
