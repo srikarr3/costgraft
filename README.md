@@ -1,6 +1,6 @@
 # CostGraft — Warehouse FinOps, Lineage & SQL Anti-Pattern Profiler
 
-> **"Dead Mart & Cost Killer"**: Parse SQL ASTs with `sqlglot`, trace column-level lineage & cost attribution, detect transitive zombie tables and partition-pruning failures, verify fixes with real DuckDB + Parquet row-group benchmarks, and generate automated PR patches.
+> **"Dead Mart & Cost Killer"**: Parse SQL ASTs with `sqlglot`, trace column-level lineage & cost attribution, detect transitive zombie tables and partition-pruning failures, verify fixes with real DuckDB `EXPLAIN (ANALYZE, FORMAT JSON)` + Parquet benchmarks, gate PRs in CI, and open automated FinOps fix PRs.
 
 [![CI](https://github.com/srikarr3/costgraft/actions/workflows/ci.yml/badge.svg)](https://github.com/srikarr3/costgraft/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,9 +13,9 @@
 Data teams silently burn thousands of dollars per month on three preventable mistakes:
 1. **Zombie Marts:** dbt/Airflow models rebuilt every day or hour that **nobody queries** (including upstream staging tables whose only reader is another dead mart).
 2. **Partition-Pruning Failures:** Filtering large tables with `WHERE YEAR(order_date) = 2026` or missing `PARTITION BY` / `CLUSTER BY` keys, forcing 100% full-table scans.
-3. **Costly SQL Anti-Patterns:** `SELECT *` on wide columnar tables, accidental `CROSS JOIN`s, leading wildcards (`LIKE '%@gmail.com'`), and redundant `ORDER BY` inside CTEs.
+3. **Costly SQL Anti-Patterns:** `SELECT *` on wide columnar tables, accidental `CROSS JOIN`s, leading wildcards (`LIKE '%@gmail.com'`), `UNION` instead of `UNION ALL`, and redundant `ORDER BY` inside CTEs.
 
-**CostGraft** connects query logs + dbt metadata into one lineage-aware cost graph—and generates reviewable `.patch` diffs to fix them.
+**CostGraft** connects query logs + dbt metadata into one lineage-aware cost graph—and generates reviewable `.patch` diffs (or opens a GitHub PR) to fix them.
 
 ---
 
@@ -34,13 +34,25 @@ New to Data Engineering, `sqlglot`, or Parquet internals? Start here:
 ```text
   Warehouse Logs & Metadata               sqlglot AST & Lineage                 Actionable Outputs
 ┌───────────────────────────┐         ┌───────────────────────────┐       ┌─────────────────────────────┐
-│ • DuckDB JSON Profiles    │         │ • AST Anti-Pattern Rules  │       │ • Unified Diff PR Patches   │
-│ • Snowflake QUERY_HISTORY │────────▶│ • Column-Level Lineage    │──────▶│   (dbt config & SQL fixes)  │
-│ • BigQuery JOBS Schema    │         │ • Transitive Zombie BFS   │       │ • Real Parquet Benchmarks   │
-│ • Postgres pg_stat_stmts  │         │ • Partition/Cluster Score │       │ • Interactive HTML / FastAPI│
-│ • dbt Models & Schedules  │         │                           │       │ • Markdown & JSON Reports   │
+│ • Live Postgres/SF/BQ     │         │ • 7 AST Anti-Pattern Rules│       │ • Unified Diff PR Patches   │
+│ • DuckDB JSON Profiles    │────────▶│ • Column-Level Lineage    │──────▶│ • Automated GitHub PR Bot   │
+│ • Snowflake QUERY_HISTORY │         │ • Transitive Zombie BFS   │       │ • CI / Pre-Commit SQL Gate  │
+│ • BigQuery JOBS Schema    │         │ • Partition/Cluster Score │       │ • DuckDB EXPLAIN Benchmarks │
+│ • dbt Models & Schedules  │         │                           │       │ • Interactive HTML / FastAPI│
 └───────────────────────────┘         └───────────────────────────┘       └─────────────────────────────┘
 ```
+
+---
+
+## Verified 3,000,000-Row Scale Benchmark (`DuckDB EXPLAIN ANALYZE`)
+
+Running `costgraft bench-scale --rows 3000000` compares an unsorted 3M-row multi-tenant Parquet dataset against a `(tenant_id, event_date)` clustered layout using DuckDB's real `EXPLAIN (ANALYZE, FORMAT JSON)` engine metrics:
+
+| Metric | Before (Unsorted Parquet) | After (Clustered Parquet) | Improvement |
+|---|---:|---:|---:|
+| **Median Query Latency** | `67.08 ms` | `15.82 ms` | **`4.24x` faster** |
+| **DuckDB Bytes Scanned** | `18,868,733 B` | `145,606 B` | **`-99.2%` bytes scanned** |
+| **Row Groups Scanned** | `59 / 59` | `1 / 59` | **`58 / 59` row groups pruned** |
 
 ---
 
@@ -78,28 +90,26 @@ uv pip install -e ".[dev]" --python .venv/Scripts/python.exe
 .venv\Scripts\costgraft.exe serve
 ```
 
-*(Note: Both `costgraft` and `ledger` CLI entrypoints are installed. The demo generator creates real DuckDB/Parquet files and real DuckDB execution profiles alongside a simulated 30-day multi-user workload log; you can also feed your own Snowflake, BigQuery, or Postgres logs via `--format`.)*
-
 ---
 
-## Sample Output (Verified Demo Run)
+## All CLI Commands
 
-```text
-┌──────────────────────── Ledger FinOps Audit Summary ────────────────────────┐
-│ Monthly Spend: $925.60/mo  |  Estimated Savings: $192.24/mo (20.8%)         │
-│ Zombies: 3 ($67.89/mo)  |  Partition Issues: 3 ($94.79/mo)  |  SQL          │
-│ Anti-Patterns: 11  |  Patches: 8                                            │
-└─────────────────────────────────────────────────────────────────────────────┘
+| Command | What It Does |
+|---|---|
+| `costgraft init-demo` | Builds local DuckDB + Parquet lake, sample dbt project, and 30-day query logs |
+| `costgraft analyze` | Runs full E2E FinOps audit, `EXPLAIN ANALYZE` benchmarks, HTML/MD/JSON reports, and `.patch` diffs |
+| `costgraft bench-scale --rows 3000000` | Runs a 3M-row real DuckDB `EXPLAIN ANALYZE` Parquet clustering benchmark |
+| `costgraft check <paths> --fail-on high` | CI / pre-commit SQL gate blocking expensive SQL anti-patterns before merge (also in [finops-pr-bot.yml](.github/workflows/finops-pr-bot.yml) & [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)) |
+| `costgraft pull postgres --dsn ...` | Pulls live `pg_stat_statements` + table metadata (also supports `snowflake` & `bigquery`) |
+| `costgraft open-pr` | Previews (`--execute` to run `gh pr create`) an automated FinOps fix PR |
+| `costgraft serve` | Launches the interactive FinOps web dashboard & REST API |
 
-Real DuckDB + Parquet Before/After Benchmarks:
-- analytics.fct_orders       → 93.3% row-group pruning (28/30 row groups pruned)
-- analytics.fct_events_daily → 95.5% row-group pruning (21/22 row groups pruned)
+### Live Postgres Demo (Docker)
+```bash
+docker compose up -d
+costgraft pull postgres --dsn "postgresql://costgraft:costgraft_dev@localhost:5432/warehouse" --out-dir live_pg
+costgraft analyze --catalog live_pg/table_catalog.json --query-log live_pg/query_history.jsonl --no-benchmark
 ```
-
-Outputs generated in `demo_workspace/finops_out/`:
-- `ledger_report.html` — Self-contained interactive FinOps dashboard with clickable SVG lineage graph
-- `ledger_report.md` / `ledger_report.json` — Markdown & machine-readable reports
-- `patches/*.patch` — Unified diffs for dbt model deprecation, `schedules.yml`, `partition_by`/`cluster_by`, and SQL rewrites
 
 ---
 
@@ -108,10 +118,3 @@ Outputs generated in `demo_workspace/finops_out/`:
 ```bash
 pytest -v
 ```
-
-## Roadmap
-
-- [ ] Live warehouse connectors (`snowflake-connector-python`, `google-cloud-bigquery`)
-- [ ] Additional `sqlglot` AST rules (`UNION` vs `UNION ALL`, `SELECT DISTINCT *`, implicit casts on join keys)
-- [ ] Slack / Microsoft Teams FinOps digest alerts
-- [ ] Automated GitHub PR creation via `gh` CLI

@@ -418,6 +418,26 @@ def analyze_query_ast(
                 )
             )
 
+    # LP007: UNION without ALL forces unnecessary distributed distinct/sort
+    for union_node in tree.find_all(exp.Union):
+        if union_node.args.get("distinct", True):
+            findings.append(
+                AntiPatternFinding(
+                    rule_id="LP007_UNION_WITHOUT_ALL",
+                    severity=Severity.MEDIUM,
+                    query_id=event.query_id,
+                    user_name=event.user_name,
+                    table_name=primary_table,
+                    title="UNION triggers unnecessary deduplication sort",
+                    description="UNION performs a global distinct/sort; use UNION ALL unless exact deduplication is required.",
+                    wasted_bytes_est=int(event.bytes_scanned * 0.2),
+                    monthly_cost_impact_usd=round(base_cost * 0.2, 4),
+                    original_snippet=union_node.sql(dialect=event.dialect)[:180],
+                    suggested_rewrite="Replace UNION with UNION ALL if input sets are disjoint or duplicates are acceptable.",
+                )
+            )
+            break
+
     return findings
 
 

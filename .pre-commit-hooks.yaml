@@ -1,0 +1,6 @@
+- id: costgraft-sql-check
+  name: CostGraft SQL FinOps Gate
+  description: Block expensive SQL anti-patterns (SELECT *, non-SARGable filters, CROSS JOINs) before commit.
+  entry: costgraft check --fail-on high
+  language: python
+  files: \.sql$

@@ -61,16 +61,19 @@ def render_markdown_report(report: FinOpsReport) -> str:
         lines.extend(
             [
                 "",
-                "## 3. Real Parquet Physical Layout Benchmarks (DuckDB)",
+                "## 3. Real Parquet Physical Layout Benchmarks (DuckDB EXPLAIN ANALYZE)",
                 "",
-                "| Table | Before Latency | After Latency | Speedup | Row-Group Scan Reduction |",
-                "|---|---:|---:|---:|---:|",
+                "| Table | Before (ms) | After (ms) | Speedup | Bytes Scanned (Before → After) | Scan Reduction |",
+                "|---|---:|---:|---:|---|---:|",
             ]
         )
         for b in report.benchmarks:
+            b_bytes = _fmt_bytes(b.before_bytes_scanned) if b.before_bytes_scanned else "—"
+            a_bytes = _fmt_bytes(b.after_bytes_scanned) if b.after_bytes_scanned else "—"
             lines.append(
                 f"| `{b.table_name}` | {b.before_exec_ms:.2f} ms | {b.after_exec_ms:.2f} ms | "
-                f"**{b.speedup_factor:.2f}x** | **{b.scan_reduction_pct:.1f}%** ({b.after_row_groups_pruned_est}/{b.after_row_groups_total} row-groups pruned) |"
+                f"**{b.speedup_factor:.2f}x** | {b_bytes} → {a_bytes} | "
+                f"**{b.scan_reduction_pct:.1f}%** ({b.after_row_groups_pruned_est}/{b.after_row_groups_total} RG pruned) |"
             )
 
     lines.extend(
@@ -158,6 +161,7 @@ def render_html_report(report: FinOpsReport) -> str:
           <td class="muted">{html.escape(b.after_layout)}</td>
           <td class="num">{b.before_exec_ms:.2f} ms</td>
           <td class="num strong-emerald">{b.after_exec_ms:.2f} ms</td>
+          <td class="num">{_fmt_bytes(b.before_bytes_scanned)} &rarr; <span class="strong-emerald">{_fmt_bytes(b.after_bytes_scanned)}</span></td>
           <td class="num"><span class="badge badge-emerald">{b.speedup_factor:.2f}x</span></td>
           <td class="num strong-emerald">{b.scan_reduction_pct:.1f}% ({b.after_row_groups_pruned_est}/{b.after_row_groups_total} RG pruned)</td>
         </tr>
@@ -432,11 +436,11 @@ def render_html_report(report: FinOpsReport) -> str:
           <thead>
             <tr>
               <th>Table</th><th>Before Layout</th><th>After Layout</th>
-              <th class="num">Before</th><th class="num">After</th>
-              <th class="num">Speedup</th><th class="num">Pruning Gain</th>
+              <th class="num">Before</th><th class="num">After</th><th class="num">Bytes Scanned</th>
+              <th class="num">Speedup</th><th class="num">Scan Reduction</th>
             </tr>
           </thead>
-          <tbody>{bench_rows or '<tr><td colspan="7" class="muted">No benchmarks executed.</td></tr>'}</tbody>
+          <tbody>{bench_rows or '<tr><td colspan="8" class="muted">No benchmarks executed.</td></tr>'}</tbody>
         </table>
       </div>
       <div class="section">

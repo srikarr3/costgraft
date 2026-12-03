@@ -161,10 +161,14 @@ class BenchmarkResult(BaseModel):
     after_size_bytes: int
     before_exec_ms: float
     after_exec_ms: float
+    before_bytes_scanned: int = 0
+    after_bytes_scanned: int = 0
     before_rows_scanned: int | None = None
     after_rows_scanned: int | None = None
     before_row_groups_total: int = 0
+    before_row_groups_scanned: int = 0
     after_row_groups_total: int = 0
+    after_row_groups_scanned: int = 0
     after_row_groups_pruned_est: int = 0
     speedup_factor: float = 1.0
     scan_reduction_pct: float = 0.0

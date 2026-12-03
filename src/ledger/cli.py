@@ -1,10 +1,10 @@
-"""Rich Typer CLI for Ledger FinOps & Anti-Pattern Profiler."""
+"""Rich Typer CLI for CostGraft / Ledger FinOps & Anti-Pattern Profiler."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 import uvicorn
@@ -12,14 +12,18 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from ledger.analyzer.sql_gate import check_sql_paths
+from ledger.detectors.benchmark import run_scale_benchmark
 from ledger.ingest.demo_warehouse import build_demo_workspace
-from ledger.models import FinOpsReport
-from ledger.pipeline import run_analysis_pipeline
+from ledger.ingest.live_connectors import pull_bigquery_live, pull_postgres_live, pull_snowflake_live
+from ledger.models import FinOpsReport, Severity
+from ledger.patches.pr_bot import open_finops_pr
+from ledger.pipeline import load_table_catalog, run_analysis_pipeline
 from ledger.report.html_report import render_html_report, render_markdown_report
 
 app = typer.Typer(
-    name="ledger",
-    help="Ledger: Warehouse FinOps & SQL Anti-Pattern Profiler (Dead Mart & Cost Killer).",
+    name="costgraft",
+    help="CostGraft: Warehouse FinOps, Column Lineage & SQL Anti-Pattern Profiler.",
     no_args_is_help=True,
 )
 console = Console()
@@ -40,7 +44,7 @@ def init_demo(
             f"DuckDB: [cyan]{info['duckdb_path']}[/cyan]\n"
             f"dbt Project: [cyan]{info['dbt_dir']}[/cyan]\n"
             f"Tables: [bold]{info['table_count']}[/bold] | Query Events (30d): [bold]{info['query_event_count']}[/bold]",
-            title="Ledger Demo Initialized",
+            title="CostGraft Demo Initialized",
         )
     )
 
@@ -85,6 +89,120 @@ def analyze(
     _print_rich_summary(report, out_dir, html_path, md_path)
 
 
+@app.command("check")
+def check(
+    paths: List[Path] = typer.Argument(..., help="SQL files or directories (e.g. dbt models/) to check."),
+    dialect: str = typer.Option("duckdb", "--dialect", "-d", help="SQL dialect: duckdb|snowflake|bigquery|postgres"),
+    catalog: Optional[Path] = typer.Option(None, "--catalog", "-c", help="Optional table_catalog.json for schema-aware checks."),
+    fail_on: str = typer.Option("high", "--fail-on", help="Fail exit code on severity >= critical|high|medium|low|none"),
+    output_format: str = typer.Option("table", "--format", "-f", help="Output format: table|json|github"),
+) -> None:
+    """CI / Pre-commit SQL FinOps gate: block costly SQL anti-patterns before merge."""
+    cat_map = load_table_catalog(catalog) if catalog and catalog.exists() else {}
+    threshold = None if fail_on.lower() == "none" else Severity(fail_on.lower())
+    violations, should_fail = check_sql_paths(paths, dialect=dialect, catalog_map=cat_map, fail_on=threshold)
+
+    if output_format == "json":
+        payload = [
+            {"file": str(v.file_path), **v.finding.model_dump(mode="json")}
+            for v in violations
+        ]
+        typer.echo(json.dumps(payload, indent=2))
+    elif output_format == "github":
+        for v in violations:
+            level = "error" if v.finding.severity in (Severity.CRITICAL, Severity.HIGH) else "warning"
+            typer.echo(
+                f"::{level} file={v.file_path.as_posix()}::"
+                f"[{v.finding.rule_id}] {v.finding.title} | Fix: {v.finding.suggested_rewrite or ''}"
+            )
+    else:
+        if not violations:
+            console.print("[bold green]CostGraft SQL Gate passed: 0 anti-patterns found.[/bold green]")
+        else:
+            tbl = Table(title=f"CostGraft SQL Gate ({len(violations)} finding(s))")
+            tbl.add_column("File", style="cyan")
+            tbl.add_column("Severity")
+            tbl.add_column("Rule")
+            tbl.add_column("Finding & Fix")
+            for v in violations:
+                tbl.add_row(
+                    str(v.file_path),
+                    v.finding.severity.value.upper(),
+                    v.finding.rule_id,
+                    f"{v.finding.title}\n[green]Fix:[/green] {v.finding.suggested_rewrite or ''}",
+                )
+            console.print(tbl)
+
+    if should_fail:
+        raise typer.Exit(code=1)
+
+
+@app.command("pull")
+def pull(
+    source: str = typer.Argument(..., help="Live source: postgres | snowflake | bigquery"),
+    out_dir: Path = typer.Option(Path("live_workspace"), "--out-dir", "-o", help="Output directory for pulled catalog & query logs."),
+    dsn: Optional[str] = typer.Option(None, "--dsn", help="Postgres DSN (e.g. postgresql://costgraft:costgraft_dev@localhost:5432/warehouse)"),
+    project: Optional[str] = typer.Option(None, "--project", help="BigQuery GCP project ID."),
+    database: str = typer.Option("ANALYTICS", "--database", help="Snowflake database name."),
+    lookback_days: int = typer.Option(30, "--lookback-days"),
+) -> None:
+    """Pull real query history & table metadata from a live Postgres, Snowflake, or BigQuery warehouse."""
+    src = source.lower()
+    if src == "postgres":
+        if not dsn:
+            raise typer.BadParameter("--dsn is required for postgres.")
+        res = pull_postgres_live(dsn, out_dir)
+    elif src == "snowflake":
+        res = pull_snowflake_live(out_dir, database=database, lookback_days=lookback_days)
+    elif src == "bigquery":
+        if not project:
+            raise typer.BadParameter("--project is required for bigquery.")
+        res = pull_bigquery_live(project, out_dir, lookback_days=lookback_days)
+    else:
+        raise typer.BadParameter("Supported sources: postgres, snowflake, bigquery")
+
+    console.print(Panel.fit(json.dumps(res, indent=2), title=f"Pulled Live Metadata ({src})"))
+
+
+@app.command("bench-scale")
+def bench_scale(
+    rows: int = typer.Option(3_000_000, "--rows", "-n", help="Number of rows to benchmark in DuckDB + Parquet."),
+    out_dir: Path = typer.Option(Path("demo_workspace/scale_bench"), "--out-dir", "-o"),
+) -> None:
+    """Run a multi-million-row DuckDB EXPLAIN (ANALYZE, FORMAT JSON) Parquet clustering benchmark."""
+    console.print(f"[bold cyan]Running {rows:,}-row DuckDB EXPLAIN ANALYZE Parquet benchmark...[/bold cyan]")
+    res = run_scale_benchmark(out_dir, num_rows=rows)
+    tbl = Table(title=f"Scale Benchmark ({rows:,} rows)")
+    tbl.add_column("Metric", style="cyan")
+    tbl.add_column("Before (Unsorted)", justify="right")
+    tbl.add_column("After (Clustered)", justify="right", style="bold green")
+    tbl.add_row("Median Query Latency", f"{res.before_exec_ms:.2f} ms", f"{res.after_exec_ms:.2f} ms ({res.speedup_factor:.2f}x)")
+    tbl.add_row("DuckDB Bytes Scanned", f"{res.before_bytes_scanned:,} B", f"{res.after_bytes_scanned:,} B (-{res.scan_reduction_pct:.1f}%)")
+    tbl.add_row("Row Groups Scanned", f"{res.before_row_groups_scanned}/{res.before_row_groups_total}", f"{res.after_row_groups_scanned}/{res.after_row_groups_total}")
+    tbl.add_row("Rows Scanned (Engine)", f"{res.before_rows_scanned or 0:,}", f"{res.after_rows_scanned or 0:,}")
+    console.print(tbl)
+
+
+@app.command("open-pr")
+def open_pr(
+    report_json: Path = typer.Option(Path("demo_workspace/finops_out/ledger_report.json"), "--report", "-r"),
+    repo_dir: Path = typer.Option(Path("."), "--repo-dir"),
+    patches_dir: Optional[Path] = typer.Option(Path("demo_workspace/finops_out/patches"), "--patches-dir"),
+    base_branch: str = typer.Option("main", "--base"),
+    execute: bool = typer.Option(False, "--execute", help="Actually create branch, commit, push, and call `gh pr create`."),
+) -> None:
+    """Open an automated GitHub PR with CostGraft FinOps fixes (dry-run by default)."""
+    report = FinOpsReport.model_validate(json.loads(report_json.read_text(encoding="utf-8")))
+    res = open_finops_pr(
+        report,
+        repo_dir=repo_dir,
+        base_branch=base_branch,
+        patches_dir=patches_dir,
+        dry_run=not execute,
+    )
+    console.print(Panel.fit(json.dumps(res, indent=2), title="CostGraft PR Bot"))
+
+
 @app.command("serve")
 def serve(
     report_json: Path = typer.Option(Path("demo_workspace/finops_out/ledger_report.json"), "--report", "-r", help="Path to ledger_report.json"),
@@ -96,7 +214,7 @@ def serve(
 
     data = json.loads(report_json.read_text(encoding="utf-8"))
     report = FinOpsReport.model_validate(data)
-    console.print(f"[bold green]Serving Ledger FinOps Dashboard at[/bold green] http://{host}:{port}")
+    console.print(f"[bold green]Serving CostGraft FinOps Dashboard at[/bold green] http://{host}:{port}")
     uvicorn.run(create_app(report), host=host, port=port, log_level="warning")
 
 
@@ -110,7 +228,7 @@ def _print_rich_summary(report: FinOpsReport, out_dir: Path, html_path: Path, md
             f"Partition Issues: [bold yellow]{s.partition_issue_count}[/bold yellow] (${s.partition_monthly_savings_usd:,.2f}/mo)  |  "
             f"SQL Anti-Patterns: [bold cyan]{s.antipattern_count}[/bold cyan]  |  "
             f"Patches: [bold]{s.patch_count}[/bold]",
-            title="Ledger FinOps Audit Summary",
+            title="CostGraft FinOps Audit Summary",
         )
     )
 
@@ -132,17 +250,19 @@ def _print_rich_summary(report: FinOpsReport, out_dir: Path, html_path: Path, md
     console.print(zt)
 
     if report.benchmarks:
-        bt = Table(title="Real DuckDB + Parquet Before/After Benchmarks")
+        bt = Table(title="Real DuckDB EXPLAIN ANALYZE + Parquet Benchmarks")
         bt.add_column("Table", style="cyan")
         bt.add_column("Before (ms)", justify="right")
         bt.add_column("After (ms)", justify="right", style="green")
+        bt.add_column("Bytes Scanned", justify="right")
         bt.add_column("Speedup", justify="right", style="bold green")
-        bt.add_column("Row-Group Pruning", justify="right", style="bold green")
+        bt.add_column("Scan Reduction", justify="right", style="bold green")
         for b in report.benchmarks:
             bt.add_row(
                 b.table_name,
                 f"{b.before_exec_ms:.2f}",
                 f"{b.after_exec_ms:.2f}",
+                f"{b.before_bytes_scanned:,} -> {b.after_bytes_scanned:,}",
                 f"{b.speedup_factor:.2f}x",
                 f"{b.scan_reduction_pct:.1f}% ({b.after_row_groups_pruned_est}/{b.after_row_groups_total} pruned)",
             )

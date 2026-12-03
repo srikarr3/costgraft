@@ -1,0 +1,24 @@
+name: SQL FinOps PR Gate
+
+on:
+  pull_request:
+    paths:
+      - "**/*.sql"
+
+jobs:
+  sql-finops-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install CostGraft
+        run: pip install -e .
+
+      - name: Lint SQL models for FinOps anti-patterns
+        run: costgraft check . --fail-on high --format github

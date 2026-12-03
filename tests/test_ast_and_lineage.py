@@ -108,3 +108,10 @@ def test_column_level_lineage() -> None:
     pairs = {(e.source_table, e.source_column, e.target_column, e.transform_kind) for e in edges}
     assert ("analytics.fct_orders", "tenant_id", "tenant_id", "direct") in pairs
     assert ("analytics.fct_orders", "amount_usd", "total_revenue", "aggregate") in pairs
+
+
+def test_union_without_all() -> None:
+    cat = _catalog()
+    sql = "SELECT order_id FROM analytics.fct_orders UNION SELECT order_id FROM analytics.fct_orders"
+    findings = analyze_query_ast(_ev(sql), cat)
+    assert any(f.rule_id == "LP007_UNION_WITHOUT_ALL" for f in findings)

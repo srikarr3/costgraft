@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: costgraft-postgres
+    environment:
+      POSTGRES_USER: costgraft
+      POSTGRES_PASSWORD: costgraft_dev
+      POSTGRES_DB: warehouse
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+      - "-c"
+      - "pg_stat_statements.track=all"
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./docker/postgres_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
